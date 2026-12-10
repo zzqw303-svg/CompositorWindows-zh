@@ -7,7 +7,7 @@ on:
 
 jobs:
   build-zh:
-    runs-on: windows-2025
+    runs-on: windows-2022
     timeout-minutes: 45
 
     steps:
@@ -67,7 +67,13 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $vswhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
           $vsRoot = & $vswhere -version '[17.0,18.0)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
-          if (-not $vsRoot) { throw 'Visual Studio 2022 C++ tools not found' }
+          if (-not $vsRoot) {
+            $vsRoot = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
+          }
+          if (-not $vsRoot) {
+            & $vswhere -all
+            throw 'Visual Studio C++ tools not found'
+          }
           Write-Host "Using Visual Studio: $vsRoot"
 
           & ./scripts/bootstrap-imaging.ps1 -VsRoot $vsRoot -SkipModel
@@ -83,9 +89,21 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $vswhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
           $vsRoot = & $vswhere -version '[17.0,18.0)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
+          if (-not $vsRoot) {
+            $vsRoot = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
+          }
           $vsCmake = Join-Path $vsRoot 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin'
           if (Test-Path $vsCmake) { $env:PATH = "$vsCmake;$env:PATH" }
-          & cmake --version
+          $verLine = (& cmake --version | Select-Object -First 1)
+          Write-Host "CMake: $verLine"
+          if ($verLine -match '(\d+\.\d+\.\d+)') {
+            if ([version]$Matches[1] -lt [version]'3.31.6') {
+              Write-Host 'Upgrading CMake via choco...'
+              choco upgrade cmake --yes --no-progress
+              $env:PATH = "C:\Program Files\CMake\bin;$env:PATH"
+              & cmake --version
+            }
+          }
 
           $qtPrefix = (Resolve-Path 'dependencies/qt').Path.Replace('\', '/')
           & cmake -S . -B build/release -G "Visual Studio 17 2022" -A x64 `
