@@ -1,0 +1,124 @@
+name: Build Compositor Windows (Simplified Chinese)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-zh:
+    runs-on: windows-2025
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Download official v1.6.4 portable runtime (for locked DLLs)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $portableZip = Join-Path $env:RUNNER_TEMP 'CompositorWindows-1.6.4-portable.zip'
+          $portableDir = Join-Path $env:RUNNER_TEMP 'portable'
+          Invoke-WebRequest -Uri 'https://github.com/Cengokill/CompositorWindows/releases/download/v1.6.4/CompositorWindows-1.6.4-portable.zip' -OutFile $portableZip
+          Expand-Archive -Path $portableZip -DestinationPath $portableDir -Force
+          Get-ChildItem (Join-Path $portableDir 'CompositorWindows') | Select-Object -First 10 Name
+
+      - name: Download locked Qt 6.8.3 & ONNX Runtime SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $lock = Get-Content 'dependencies.lock.json' -Raw | ConvertFrom-Json
+          $imgLock = Get-Content 'dependencies/imaging/lock.json' -Raw | ConvertFrom-Json
+
+          # 1. Qt 6.8.3 MSVC2022
+          New-Item -ItemType Directory -Force 'dependencies/downloads', 'dependencies/qt' | Out-Null
+          $qtArchive = 'dependencies/downloads/qtbase.7z'
+          Invoke-WebRequest -Uri $lock.qt.url -OutFile $qtArchive
+          if ((Get-FileHash $qtArchive -Algorithm SHA256).Hash -ine $lock.qt.sha256) {
+            throw 'Qt archive SHA256 mismatch'
+          }
+          Push-Location 'dependencies/qt'
+          try {
+            & cmake -E tar xf ..\downloads\qtbase.7z
+            if ($LASTEXITCODE) { throw 'Qt extraction failed' }
+          } finally {
+            Pop-Location
+          }
+
+          # 2. ONNX Runtime 1.30.0 headers & import lib
+          $ortAsset = $imgLock.assets | Where-Object { $_.path -like '*onnxruntime-win-x64-1.30.0.zip' } | Select-Object -First 1
+          $ortZip = $ortAsset.path
+          New-Item -ItemType Directory -Force (Split-Path $ortZip -Parent) | Out-Null
+          Invoke-WebRequest -Uri $ortAsset.url -OutFile $ortZip
+          if ((Get-FileHash $ortZip -Algorithm SHA256).Hash -ine $ortAsset.sha256) {
+            throw 'ONNX Runtime archive SHA256 mismatch'
+          }
+          Expand-Archive -Path $ortZip -DestinationPath 'dependencies/imaging' -Force
+
+      - name: Build native imaging libs (libde265, LibRaw, libheif) & restore locked DLLs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
+          $vsRoot = & $vswhere -version '[17.0,18.0)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
+          if (-not $vsRoot) { throw 'Visual Studio 2022 C++ tools not found' }
+          Write-Host "Using Visual Studio: $vsRoot"
+
+          & ./scripts/bootstrap-imaging.ps1 -VsRoot $vsRoot -SkipModel
+          if ($LASTEXITCODE) { throw 'bootstrap-imaging.ps1 failed' }
+
+          $runtimeDir = Join-Path $env:RUNNER_TEMP 'portable\CompositorWindows'
+          & ./scripts/restore-imaging-runtime.ps1 -RuntimeDirectory $runtimeDir
+          if ($LASTEXITCODE) { throw 'restore-imaging-runtime.ps1 failed' }
+
+      - name: Ensure CMake >= 3.31.6 & Build Compositor (Release)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
+          $vsRoot = & $vswhere -version '[17.0,18.0)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
+          $vsCmake = Join-Path $vsRoot 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin'
+          if (Test-Path $vsCmake) { $env:PATH = "$vsCmake;$env:PATH" }
+          & cmake --version
+
+          $qtPrefix = (Resolve-Path 'dependencies/qt').Path.Replace('\', '/')
+          & cmake -S . -B build/release -G "Visual Studio 17 2022" -A x64 `
+            "-DCMAKE_PREFIX_PATH=$qtPrefix" `
+            -DBUILD_TESTING=OFF
+          if ($LASTEXITCODE) { throw 'CMake configure failed' }
+
+          & cmake --build build/release --config Release --target Compositor --parallel 4
+          if ($LASTEXITCODE) { throw 'CMake build failed' }
+
+      - name: Stage Simplified Chinese patch package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path $env:RUNNER_TEMP 'Compositor-zh_CN-patch'
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          Copy-Item 'build/release/Release/Compositor.exe' (Join-Path $stage 'Compositor.exe')
+          Copy-Item 'assets/i18n/zh_CN.json' (Join-Path $stage 'zh_CN.json')
+          @"
+          CompositorWindows v1.6.4 简体中文汉化补丁
+          ========================================
+          使用方法：
+          1. 将本目录中的 Compositor.exe 和 zh_CN.json 复制到 D:\CompositorWindows\（覆盖原 Compositor.exe，建议先备份原版）。
+          2. 直接双击 Compositor.exe 即可使用简体中文界面。
+          3. 如需微调任何中文翻译，用记事本编辑同目录下的 zh_CN.json 后重启软件即可生效，无需重新编译。
+          4. 如需临时恢复英文原版界面，设置环境变量 COMPOSITOR_DISABLE_ZH=1 后启动即可。
+          "@ | Set-Content -Path (Join-Path $stage '使用说明.txt') -Encoding UTF8
+
+          Get-ChildItem $stage | Select-Object Name, Length | Format-Table -AutoSize
+
+      - name: Upload Chinese patch artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Compositor-v1.6.4-zh_CN-patch
+          path: ${{ runner.temp }}\Compositor-zh_CN-patch
+          retention-days: 30
